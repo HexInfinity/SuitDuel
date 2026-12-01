@@ -75,6 +75,8 @@ jobs:
         run: npm run test
 
       - name: Build Web Production Bundle
+        env:
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID }}
         run: npm run build
 
       - name: Sync Capacitor Android
@@ -83,10 +85,25 @@ jobs:
 
       - name: Build Android Debug APK
         if: ${{ inputs.deploy_target == 'all' || inputs.deploy_target == 'appdistribution' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          export ANDROID_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/suitduel-persistent.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/suitduel-persistent.jks"
+          fi
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+          fi
+          rm -f "$RUNNER_TEMP/suitduel-persistent.jks"
 
       - name: Upload APK Workflow Artifact
         if: ${{ inputs.deploy_target == 'all' || inputs.deploy_target == 'appdistribution' }}

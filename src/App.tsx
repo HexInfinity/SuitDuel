@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, RotateCcw, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import { sfx } from './audio/sfx';
+import { BackupPrivacyModal } from './components/BackupPrivacyModal';
 import {
   TARGET_HP,
   createInitialState,
@@ -9,7 +10,7 @@ import {
   runAiTurn,
   usePlayerReshuffle,
 } from './game/engine';
-import { loadConfig, loadStats, recordDuelOutcome, saveConfig } from './game/storage';
+import { hydrateFromNativePreferences, loadConfig, loadStats, recordDuelOutcome, saveConfig } from './game/storage';
 import type { CareerStats, DeckMode, GameConfig, GameState, SuitId } from './game/types';
 
 function suitClass(suit: SuitId): string {
@@ -22,6 +23,13 @@ export default function App() {
   const [state, setState] = useState<GameState>(() => createInitialState(loadConfig()));
   const [stats, setStats] = useState<CareerStats>(() => loadStats());
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+
+  useEffect(() => {
+    void hydrateFromNativePreferences().then((restored) => {
+      if (restored) setStats(restored);
+    });
+  }, []);
 
   // Trigger AI turn automatically when it's Rival's turn.
   useEffect(() => {
@@ -118,6 +126,10 @@ export default function App() {
           </button>
           <button type="button" className="sd-btn" onClick={handleToggleSpeed}>
             {config.speed}x
+          </button>
+          <button type="button" className="sd-btn" onClick={() => setBackupOpen(true)} title="Backup & Privacy">
+            <ShieldCheck size={13} />
+            Backup
           </button>
           <button type="button" className="sd-btn sd-btn-emerald" onClick={openRules}>
             <BookOpen size={13} />
@@ -357,6 +369,13 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {backupOpen && (
+        <BackupPrivacyModal
+          onStatsRestored={(restored) => setStats(restored)}
+          onClose={() => setBackupOpen(false)}
+        />
       )}
 
       {/* Game Over Modal */}

@@ -1,6 +1,6 @@
 {
   "name": "suit-duel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Suit Duel: 200 — Tactical Card Duel Game",
   "type": "module",
@@ -15,6 +15,10 @@
   "dependencies": {
     "@capacitor/android": "^8.6.2",
     "@capacitor/core": "^8.6.2",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/preferences": "^8.0.1",
+    "@capacitor/share": "^8.0.3",
+    "@capgo/capacitor-social-login": "^8.7.13",
     "lucide-react": "^1.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
