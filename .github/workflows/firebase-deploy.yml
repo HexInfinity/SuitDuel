@@ -28,9 +28,9 @@ on:
         default: 'ajmckenna88@googlemail.com'
         type: string
       release_notes:
-        description: 'Release Notes for Testers'
+        description: 'Release Notes for Testers (defaults to package.json version if empty)'
         required: false
-        default: 'Suit Duel: 200 v0.1.0 Android APK release.'
+        default: ''
         type: string
 
 permissions:
@@ -68,6 +68,19 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Check Version Sync
+        run: npm run version:check
+
+      - name: Resolve Release Notes
+        id: meta
+        run: |
+          APP_VER=$(node -p "require('./package.json').version")
+          NOTES="${{ inputs.release_notes }}"
+          if [ -z "$NOTES" ]; then
+            NOTES="Suit Duel: 200 v${APP_VER} release."
+          fi
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -75,6 +88,8 @@ jobs:
         run: npm run test
 
       - name: Build Web Production Bundle
+        env:
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID }}
         run: npm run build
 
       - name: Sync Capacitor Android
@@ -83,10 +98,25 @@ jobs:
 
       - name: Build Android Debug APK
         if: ${{ inputs.deploy_target == 'all' || inputs.deploy_target == 'appdistribution' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          export ANDROID_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/suitduel-persistent.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/suitduel-persistent.jks"
+          fi
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+          fi
+          rm -f "$RUNNER_TEMP/suitduel-persistent.jks"
 
       - name: Upload APK Workflow Artifact
         if: ${{ inputs.deploy_target == 'all' || inputs.deploy_target == 'appdistribution' }}
@@ -100,7 +130,7 @@ jobs:
         env:
           FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
         run: |
-          npx -y firebase-tools@latest deploy --only "hosting:${{ inputs.hosting_target }}" --project "${{ inputs.firebase_project }}" --message "${{ inputs.release_notes }}" --token "$FIREBASE_TOKEN"
+          npx -y firebase-tools@latest deploy --only "hosting:${{ inputs.hosting_target }}" --project "${{ inputs.firebase_project }}" --message "${{ steps.meta.outputs.notes }}" --token "$FIREBASE_TOKEN"
 
       - name: Upload APK to Firebase App Distribution
         if: ${{ inputs.deploy_target == 'all' || inputs.deploy_target == 'appdistribution' }}
@@ -115,6 +145,6 @@ jobs:
           npx -y firebase-tools@latest appdistribution:distribute android/app/build/outputs/apk/debug/app-debug.apk \
             --app "$FIREBASE_ANDROID_APP_ID" \
             --testers "${{ inputs.testers }}" \
-            --release-notes "${{ inputs.release_notes }}" \
+            --release-notes "${{ steps.meta.outputs.notes }}" \
             --project "${{ inputs.firebase_project }}" \
             --token "$FIREBASE_TOKEN"

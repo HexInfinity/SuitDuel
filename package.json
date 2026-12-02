@@ -1,6 +1,6 @@
 {
   "name": "suit-duel",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Suit Duel: 200 — Tactical Card Duel Game",
   "type": "module",
@@ -10,11 +10,16 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "version:check": "node -e \"const p=require('./package.json'),l=require('./package-lock.json'); if(p.version!==l.version||p.version!==l.packages[''].version){console.error('Version mismatch:',p.version,l.version);process.exit(1)}\"",
     "cap:sync": "npx cap sync android"
   },
   "dependencies": {
     "@capacitor/android": "^8.6.2",
     "@capacitor/core": "^8.6.2",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/preferences": "^8.0.1",
+    "@capacitor/share": "^8.0.3",
+    "@capgo/capacitor-social-login": "^8.7.13",
     "lucide-react": "^1.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
