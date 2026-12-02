@@ -1,8 +1,10 @@
-import type { CareerStats, GameConfig } from './types';
+import type { CareerStats, GameConfig, GameState } from './types';
 
 const CONFIG_KEY = 'suit-duel.config.v1';
 const STATS_KEY = 'suit-duel.stats.v1';
 const CONFLICT_BACKUP_KEY = 'suit-duel.conflict_backup.v1';
+const AUTO_SYNC_KEY = 'suit-duel.autosync.v1';
+const ACTIVE_DUEL_KEY = 'suit-duel.active_duel.v1';
 
 export const DEFAULT_CONFIG: GameConfig = {
   maxReshuffles: 1,
@@ -22,28 +24,55 @@ export const DEFAULT_STATS: CareerStats = {
   bestStreak: 0,
 };
 
+function isNativeCapacitor(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
+  );
+}
+
+function mirrorToNativePreferences(key: string, value: string): void {
+  if (!isNativeCapacitor()) return;
+  import('@capacitor/preferences')
+    .then(({ Preferences }) => Preferences.set({ key, value }))
+    .catch(() => {});
+}
+
+function removeFromNativePreferences(key: string): void {
+  if (!isNativeCapacitor()) return;
+  import('@capacitor/preferences')
+    .then(({ Preferences }) => Preferences.remove({ key }))
+    .catch(() => {});
+}
+
+export function normalizeConfig(raw?: Partial<GameConfig> | null, fallback: GameConfig = DEFAULT_CONFIG): GameConfig {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  return {
+    maxReshuffles:
+      typeof raw.maxReshuffles === 'number' && raw.maxReshuffles >= 0 && raw.maxReshuffles <= 3
+        ? raw.maxReshuffles
+        : fallback.maxReshuffles,
+    deckMode: raw.deckMode === 'director' || raw.deckMode === 'shoe' ? raw.deckMode : fallback.deckMode,
+    speed: raw.speed === 2 || raw.speed === 1 ? raw.speed : fallback.speed,
+    soundEnabled: typeof raw.soundEnabled === 'boolean' ? raw.soundEnabled : fallback.soundEnabled,
+  };
+}
+
 export function loadConfig(): GameConfig {
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
-    if (!raw) return DEFAULT_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<GameConfig>;
-    return {
-      maxReshuffles:
-        typeof parsed.maxReshuffles === 'number' && parsed.maxReshuffles >= 0 && parsed.maxReshuffles <= 3
-          ? parsed.maxReshuffles
-          : DEFAULT_CONFIG.maxReshuffles,
-      deckMode: parsed.deckMode === 'director' ? 'director' : 'shoe',
-      speed: parsed.speed === 2 ? 2 : 1,
-      soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
-    };
+    if (!raw) return { ...DEFAULT_CONFIG };
+    return normalizeConfig(JSON.parse(raw) as Partial<GameConfig>);
   } catch {
-    return DEFAULT_CONFIG;
+    return { ...DEFAULT_CONFIG };
   }
 }
 
 export function saveConfig(config: GameConfig): void {
   try {
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+    const serialized = JSON.stringify(config);
+    localStorage.setItem(CONFIG_KEY, serialized);
+    mirrorToNativePreferences(CONFIG_KEY, serialized);
   } catch {
     // Ignore storage quota errors in restricted webviews.
   }
@@ -52,14 +81,10 @@ export function saveConfig(config: GameConfig): void {
 export function loadStats(): CareerStats {
   try {
     const raw = localStorage.getItem(STATS_KEY);
-    if (!raw) return DEFAULT_STATS;
-    const parsed = JSON.parse(raw) as Partial<CareerStats>;
-    return {
-      ...DEFAULT_STATS,
-      ...parsed,
-    };
+    if (!raw) return { ...DEFAULT_STATS };
+    return normalizeStats(JSON.parse(raw) as Partial<CareerStats>);
   } catch {
-    return DEFAULT_STATS;
+    return { ...DEFAULT_STATS };
   }
 }
 
@@ -86,13 +111,6 @@ export function recordDuelOutcome(
   return next;
 }
 
-function isNativeCapacitor(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean((window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
-  );
-}
-
 export function normalizeStats(raw?: Partial<CareerStats> | null): CareerStats {
   if (!raw || typeof raw !== 'object') return { ...DEFAULT_STATS };
   return {
@@ -111,34 +129,161 @@ export function hasMeaningfulStats(stats: CareerStats): boolean {
   return stats.duelsPlayed > 0 || stats.wins > 0 || stats.losses > 0 || stats.bestStreak > 0;
 }
 
+export function statsMatch(a: CareerStats, b: CareerStats): boolean {
+  return (
+    a.duelsPlayed === b.duelsPlayed &&
+    a.wins === b.wins &&
+    a.losses === b.losses &&
+    a.ascensions === b.ascensions &&
+    a.knockouts === b.knockouts &&
+    a.bestWinTurn === b.bestWinTurn &&
+    a.currentStreak === b.currentStreak &&
+    a.bestStreak === b.bestStreak
+  );
+}
+
+export function configsMatch(a: GameConfig, b: GameConfig): boolean {
+  return (
+    a.maxReshuffles === b.maxReshuffles &&
+    a.deckMode === b.deckMode &&
+    a.speed === b.speed &&
+    a.soundEnabled === b.soundEnabled
+  );
+}
+
 export function saveStats(stats: CareerStats): void {
   try {
     const serialized = JSON.stringify(stats);
     localStorage.setItem(STATS_KEY, serialized);
-    if (isNativeCapacitor()) {
-      import('@capacitor/preferences')
-        .then(({ Preferences }) => Preferences.set({ key: STATS_KEY, value: serialized }))
-        .catch(() => {});
-    }
+    mirrorToNativePreferences(STATS_KEY, serialized);
   } catch {
     // Ignore storage quota errors.
   }
 }
 
-export async function hydrateFromNativePreferences(): Promise<CareerStats | null> {
-  if (!isNativeCapacitor()) return null;
+export function loadAutoSyncEnabled(): boolean {
   try {
-    const current = loadStats();
-    if (hasMeaningfulStats(current)) return null;
-    const { Preferences } = await import('@capacitor/preferences');
-    const { value } = await Preferences.get({ key: STATS_KEY });
-    if (!value) return null;
-    const migrated = normalizeStats(JSON.parse(value) as Partial<CareerStats>);
-    if (!hasMeaningfulStats(migrated)) return null;
-    saveStats(migrated);
-    return migrated;
+    return localStorage.getItem(AUTO_SYNC_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveAutoSyncEnabled(enabled: boolean): void {
+  try {
+    const val = enabled ? '1' : '0';
+    localStorage.setItem(AUTO_SYNC_KEY, val);
+    mirrorToNativePreferences(AUTO_SYNC_KEY, val);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function isResumableDuel(state: GameState | null | undefined): state is GameState {
+  if (!state || typeof state !== 'object') return false;
+  if (state.over) return false;
+  if (!state.you || !state.ai || !Array.isArray(state.you.hand) || !Array.isArray(state.ai.hand)) {
+    return false;
+  }
+  return state.turn > 1 || state.lastCard !== null || (Array.isArray(state.discard) && state.discard.length > 0);
+}
+
+export function loadActiveDuel(): GameState | null {
+  try {
+    const raw = localStorage.getItem(ACTIVE_DUEL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GameState;
+    return isResumableDuel(parsed) ? parsed : null;
   } catch {
     return null;
+  }
+}
+
+export function saveActiveDuel(state: GameState): void {
+  if (!isResumableDuel(state)) {
+    clearActiveDuel();
+    return;
+  }
+  try {
+    const serialized = JSON.stringify(state);
+    localStorage.setItem(ACTIVE_DUEL_KEY, serialized);
+    mirrorToNativePreferences(ACTIVE_DUEL_KEY, serialized);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function clearActiveDuel(): void {
+  try {
+    localStorage.removeItem(ACTIVE_DUEL_KEY);
+    removeFromNativePreferences(ACTIVE_DUEL_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export interface HydratedNativeState {
+  stats: CareerStats | null;
+  config: GameConfig | null;
+  autoSyncEnabled: boolean | null;
+  activeDuel: GameState | null;
+}
+
+export async function hydrateFromNativePreferences(): Promise<HydratedNativeState> {
+  const empty: HydratedNativeState = {
+    stats: null,
+    config: null,
+    autoSyncEnabled: null,
+    activeDuel: null,
+  };
+  if (!isNativeCapacitor()) return empty;
+  try {
+    const { Preferences } = await import('@capacitor/preferences');
+
+    const currentStats = loadStats();
+    if (!hasMeaningfulStats(currentStats)) {
+      const { value } = await Preferences.get({ key: STATS_KEY });
+      if (value) {
+        const migrated = normalizeStats(JSON.parse(value) as Partial<CareerStats>);
+        if (hasMeaningfulStats(migrated)) {
+          saveStats(migrated);
+          empty.stats = migrated;
+        }
+      }
+    }
+
+    if (!localStorage.getItem(CONFIG_KEY)) {
+      const { value } = await Preferences.get({ key: CONFIG_KEY });
+      if (value) {
+        const migratedCfg = normalizeConfig(JSON.parse(value) as Partial<GameConfig>);
+        saveConfig(migratedCfg);
+        empty.config = migratedCfg;
+      }
+    }
+
+    if (!localStorage.getItem(AUTO_SYNC_KEY)) {
+      const { value } = await Preferences.get({ key: AUTO_SYNC_KEY });
+      if (value === '1' || value === '0') {
+        const enabled = value === '1';
+        saveAutoSyncEnabled(enabled);
+        empty.autoSyncEnabled = enabled;
+      }
+    }
+
+    if (!localStorage.getItem(ACTIVE_DUEL_KEY)) {
+      const { value } = await Preferences.get({ key: ACTIVE_DUEL_KEY });
+      if (value) {
+        const parsed = JSON.parse(value) as GameState;
+        if (isResumableDuel(parsed)) {
+          saveActiveDuel(parsed);
+          empty.activeDuel = parsed;
+        }
+      }
+    }
+
+    return empty;
+  } catch {
+    return empty;
   }
 }
 
@@ -155,7 +300,12 @@ export function exportBackupJson(): string {
   );
 }
 
-export function importBackupJson(jsonText: string): { ok: boolean; error?: string; stats?: CareerStats; config?: GameConfig } {
+export function importBackupJson(jsonText: string): {
+  ok: boolean;
+  error?: string;
+  stats?: CareerStats;
+  config?: GameConfig;
+} {
   try {
     if (typeof jsonText !== 'string' || jsonText.length > 100 * 1024) {
       return { ok: false, error: 'Backup file exceeds maximum allowable size (100 KB).' };
@@ -163,20 +313,17 @@ export function importBackupJson(jsonText: string): { ok: boolean; error?: strin
     if (jsonText.includes('__proto__') || jsonText.includes('constructor') || jsonText.includes('prototype')) {
       return { ok: false, error: 'Invalid backup payload: forbidden property names.' };
     }
-    const parsed = JSON.parse(jsonText) as { stats?: Partial<CareerStats>; config?: Partial<GameConfig> } & Partial<CareerStats>;
+    const parsed = JSON.parse(jsonText) as {
+      stats?: Partial<CareerStats>;
+      config?: Partial<GameConfig>;
+    } & Partial<CareerStats>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { ok: false, error: 'Invalid JSON backup format.' };
     }
     const nextStats = normalizeStats(parsed.stats ?? parsed);
-    const nextConfig: GameConfig = {
-      maxReshuffles:
-        typeof parsed.config?.maxReshuffles === 'number' && parsed.config.maxReshuffles >= 0 && parsed.config.maxReshuffles <= 3
-          ? parsed.config.maxReshuffles
-          : loadConfig().maxReshuffles,
-      deckMode: parsed.config?.deckMode === 'director' ? 'director' : loadConfig().deckMode,
-      speed: parsed.config?.speed === 2 ? 2 : loadConfig().speed,
-      soundEnabled: typeof parsed.config?.soundEnabled === 'boolean' ? parsed.config.soundEnabled : loadConfig().soundEnabled,
-    };
+    const currentConfig = loadConfig();
+    const nextConfig = parsed.config ? normalizeConfig(parsed.config, currentConfig) : currentConfig;
+
     saveStats(nextStats);
     saveConfig(nextConfig);
     return { ok: true, stats: nextStats, config: nextConfig };
@@ -210,7 +357,11 @@ export function restoreConflictBackup(): CareerStats | null {
   return backup;
 }
 
-export async function exportBackupSmart(): Promise<{ method: 'share' | 'download' | 'clipboard' | 'manual'; json: string; filename: string }> {
+export async function exportBackupSmart(): Promise<{
+  method: 'share' | 'download' | 'clipboard' | 'manual';
+  json: string;
+  filename: string;
+}> {
   const json = exportBackupJson();
   const filename = `suitduel-backup-${new Date().toISOString().slice(0, 10)}.json`;
 

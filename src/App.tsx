@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { BookOpen, RotateCcw, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
 import { sfx } from './audio/sfx';
 import { BackupPrivacyModal } from './components/BackupPrivacyModal';
@@ -10,7 +10,17 @@ import {
   runAiTurn,
   usePlayerReshuffle,
 } from './game/engine';
-import { hydrateFromNativePreferences, loadConfig, loadStats, recordDuelOutcome, saveConfig } from './game/storage';
+import { suitDuelDriveSync } from './game/googleDriveSync';
+import {
+  clearActiveDuel,
+  hydrateFromNativePreferences,
+  loadActiveDuel,
+  loadConfig,
+  loadStats,
+  recordDuelOutcome,
+  saveActiveDuel,
+  saveConfig,
+} from './game/storage';
 import type { CareerStats, DeckMode, GameConfig, GameState, SuitId } from './game/types';
 
 function suitClass(suit: SuitId): string {
@@ -24,16 +34,71 @@ export default function App() {
   const [stats, setStats] = useState<CareerStats>(() => loadStats());
   const [rulesOpen, setRulesOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [resumePromptDuel, setResumePromptDuel] = useState<GameState | null>(() => loadActiveDuel());
+  const [autoSyncActive, setAutoSyncActive] = useState(() => suitDuelDriveSync.isAutoSyncEnabled());
+  const [syncNeedsAttention, setSyncNeedsAttention] = useState(false);
 
-  useEffect(() => {
-    void hydrateFromNativePreferences().then((restored) => {
-      if (restored) setStats(restored);
-    });
+  const triggerBackgroundSync = useCallback(async () => {
+    const res = await suitDuelDriveSync.syncInBackground();
+    if (!res) return;
+    if (res.status === 'downloaded' && res.stats) {
+      setStats(res.stats);
+      if (res.config) {
+        setConfig(res.config);
+        setDraftConfig(res.config);
+      }
+      setSyncNeedsAttention(false);
+    } else if (res.status === 'conflict' || res.status === 'needs-reauth') {
+      setSyncNeedsAttention(true);
+    } else if (res.success) {
+      setSyncNeedsAttention(false);
+    }
   }, []);
+
+  // Hydrate from native Capacitor Preferences (guards against WebView cache resets on upgrade) and sync on startup.
+  useEffect(() => {
+    let active = true;
+    void hydrateFromNativePreferences().then((hydrated) => {
+      if (!active) return;
+      if (hydrated.stats) setStats(hydrated.stats);
+      if (hydrated.config) {
+        setConfig(hydrated.config);
+        setDraftConfig(hydrated.config);
+      }
+      if (hydrated.autoSyncEnabled !== null) {
+        setAutoSyncActive(hydrated.autoSyncEnabled);
+      }
+      if (hydrated.activeDuel) {
+        setResumePromptDuel((prev) => prev ?? hydrated.activeDuel);
+      }
+      void triggerBackgroundSync();
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void triggerBackgroundSync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [triggerBackgroundSync]);
+
+  // Persist active mid-duel state locally; clear once finished.
+  useEffect(() => {
+    if (resumePromptDuel) return;
+    if (state.over) {
+      clearActiveDuel();
+    } else {
+      saveActiveDuel(state);
+    }
+  }, [state, resumePromptDuel]);
 
   // Trigger AI turn automatically when it's Rival's turn.
   useEffect(() => {
-    if (state.over || state.turnSide !== 'ai') return;
+    if (resumePromptDuel || state.over || state.turnSide !== 'ai') return;
     const delayMs = config.speed === 2 ? 420 : 850;
     const timer = window.setTimeout(() => {
       setState((prev) => {
@@ -42,18 +107,20 @@ export default function App() {
           sfx.playCard(next.lastCard.card.suit, next.lastCard.info.surged, config.soundEnabled);
         }
         if (next.over && next.outcome) {
+          clearActiveDuel();
           sfx.playOutcome(next.outcome.winner === 'you', config.soundEnabled);
           setStats((s) => recordDuelOutcome(s, next.outcome!.winner, next.outcome!.title, next.turn));
+          void triggerBackgroundSync();
         }
         return next;
       });
     }, delayMs);
 
     return () => window.clearTimeout(timer);
-  }, [state.over, state.turnSide, state.turn, config.speed, config.deckMode, config.soundEnabled]);
+  }, [resumePromptDuel, state.over, state.turnSide, state.turn, config.speed, config.deckMode, config.soundEnabled, triggerBackgroundSync]);
 
   const handlePlayCard = (index: number) => {
-    if (state.over || state.turnSide !== 'you') return;
+    if (resumePromptDuel || state.over || state.turnSide !== 'you') return;
     const card = state.you.hand[index];
     if (!card) return;
     const info = evalCard(card, 'you', state);
@@ -64,14 +131,17 @@ export default function App() {
     setState((prev) => {
       const next = playPlayerCard(prev, index, config.deckMode);
       if (next.over && next.outcome) {
+        clearActiveDuel();
         sfx.playOutcome(next.outcome.winner === 'you', config.soundEnabled);
         setStats((s) => recordDuelOutcome(s, next.outcome!.winner, next.outcome!.title, next.turn));
+        void triggerBackgroundSync();
       }
       return next;
     });
   };
 
   const handleReshuffle = () => {
+    if (resumePromptDuel) return;
     setState((prev) => usePlayerReshuffle(prev, config.deckMode));
   };
 
@@ -80,6 +150,7 @@ export default function App() {
     setConfig(nextConfig);
     setDraftConfig(nextConfig);
     saveConfig(nextConfig);
+    void triggerBackgroundSync();
   };
 
   const handleToggleSound = () => {
@@ -87,10 +158,19 @@ export default function App() {
     setConfig(nextConfig);
     setDraftConfig(nextConfig);
     saveConfig(nextConfig);
+    void triggerBackgroundSync();
   };
 
   const handleStartNewDuel = (nextCfg: GameConfig = config) => {
+    clearActiveDuel();
+    setResumePromptDuel(null);
     setState(createInitialState(nextCfg));
+  };
+
+  const handleContinueSavedDuel = () => {
+    if (!resumePromptDuel) return;
+    setState(resumePromptDuel);
+    setResumePromptDuel(null);
   };
 
   const handleApplyRules = () => {
@@ -98,6 +178,7 @@ export default function App() {
     saveConfig(draftConfig);
     setRulesOpen(false);
     handleStartNewDuel(draftConfig);
+    void triggerBackgroundSync();
   };
 
   const openRules = () => {
@@ -124,12 +205,31 @@ export default function App() {
           >
             {config.soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>
-          <button type="button" className="sd-btn" onClick={handleToggleSpeed}>
+          <button type="button" className="sd-btn" onClick={handleToggleSpeed} aria-label="Toggle game speed">
             {config.speed}x
           </button>
-          <button type="button" className="sd-btn" onClick={() => setBackupOpen(true)} title="Backup & Privacy">
-            <ShieldCheck size={13} />
-            Backup
+          <button
+            type="button"
+            className="sd-btn"
+            style={{ position: 'relative' }}
+            onClick={() => setBackupOpen(true)}
+            aria-label="Backup & Privacy"
+            title="Backup & Privacy"
+          >
+            <ShieldCheck size={14} />
+            {(autoSyncActive || syncNeedsAttention) && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: 3,
+                  right: 3,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: syncNeedsAttention ? '#f59e0b' : '#34d399',
+                }}
+              />
+            )}
           </button>
           <button type="button" className="sd-btn sd-btn-emerald" onClick={openRules}>
             <BookOpen size={13} />
@@ -274,6 +374,51 @@ export default function App() {
         </section>
       </main>
 
+      {/* Startup Continue / New Game Prompt */}
+      {resumePromptDuel && (
+        <div className="sd-modal-backdrop">
+          <div className="sd-modal" style={{ maxWidth: 360, textAlign: 'center', borderColor: 'rgba(52, 211, 153, 0.5)' }}>
+            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 900, color: '#fcd34d' }}>
+              Duel in Progress
+            </h2>
+            <p style={{ margin: 0, fontSize: 12, color: '#cbd5e1' }}>
+              You have an unfinished duel on Turn {resumePromptDuel.turn}. Would you like to continue or start fresh?
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div className="sd-stat-cell">
+                <div className="sd-stat-lbl">You</div>
+                <div style={{ fontWeight: 800, color: '#6ee7b7', marginTop: 3 }}>
+                  {resumePromptDuel.you.hp} HP • {resumePromptDuel.you.shield} SHD
+                </div>
+              </div>
+              <div className="sd-stat-cell">
+                <div className="sd-stat-lbl">Rival</div>
+                <div style={{ fontWeight: 800, color: '#fda4af', marginTop: 3 }}>
+                  {resumePromptDuel.ai.hp} HP • {resumePromptDuel.ai.shield} SHD
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                className="sd-cta sd-cta-emerald"
+                onClick={handleContinueSavedDuel}
+              >
+                Continue Game
+              </button>
+              <button
+                type="button"
+                className="sd-btn"
+                style={{ width: '100%', justifyContent: 'center', padding: '10px 14px' }}
+                onClick={() => handleStartNewDuel()}
+              >
+                Start New Game
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Rules & House Tuning Modal */}
       {rulesOpen && (
         <div className="sd-modal-backdrop" onClick={() => setRulesOpen(false)}>
@@ -371,9 +516,21 @@ export default function App() {
         </div>
       )}
 
+      {/* Backup & Privacy Modal */}
       {backupOpen && (
         <BackupPrivacyModal
-          onStatsRestored={(restored) => setStats(restored)}
+          onBackupRestored={(restoredStats, restoredConfig) => {
+            setStats(restoredStats);
+            if (restoredConfig) {
+              setConfig(restoredConfig);
+              setDraftConfig(restoredConfig);
+            }
+            setSyncNeedsAttention(false);
+          }}
+          onSyncStateChange={() => {
+            setAutoSyncActive(suitDuelDriveSync.isAutoSyncEnabled());
+            setSyncNeedsAttention(false);
+          }}
           onClose={() => setBackupOpen(false)}
         />
       )}

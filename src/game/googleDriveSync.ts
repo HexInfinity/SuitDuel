@@ -1,13 +1,20 @@
 import {
+  configsMatch,
   exportBackupJson,
   hasMeaningfulStats,
   importBackupJson,
+  loadAutoSyncEnabled,
+  loadConfig,
   loadStats,
+  normalizeConfig,
   normalizeStats,
+  saveAutoSyncEnabled,
+  saveConfig,
   saveConflictBackup,
   saveStats,
+  statsMatch,
 } from './storage';
-import type { CareerStats } from './types';
+import type { CareerStats, GameConfig } from './types';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const SAVE_FILE_NAME = 'suitduel_save_v1.json';
@@ -20,29 +27,44 @@ const DEFAULT_WEB_CLIENT_ID =
 
 export interface SuitDuelDriveSyncResult {
   success: boolean;
-  status: 'synced' | 'uploaded' | 'downloaded' | 'conflict' | 'error';
+  status: 'synced' | 'uploaded' | 'downloaded' | 'conflict' | 'error' | 'needs-reauth';
   stats?: CareerStats;
+  config?: GameConfig;
   localStats?: CareerStats;
   cloudStats?: CareerStats;
+  cloudConfig?: GameConfig;
   fileId?: string;
   message: string;
+}
+
+interface CloudBackupPayload {
+  stats: CareerStats;
+  config?: GameConfig;
 }
 
 class SuitDuelGoogleDriveSync {
   private accessToken: string | null = null;
   private expiresAt = 0;
   private initialized = false;
+  private inFlightSync: Promise<SuitDuelDriveSyncResult> | null = null;
 
   constructor() {
     this.restoreToken();
   }
 
   public isNativeCapacitor(): boolean {
-    return typeof window !== 'undefined' && Boolean((window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+    return (
+      typeof window !== 'undefined' &&
+      Boolean((window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
+    );
   }
 
   public isElectron(): boolean {
     return typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent);
+  }
+
+  public isAutoSyncEnabled(): boolean {
+    return loadAutoSyncEnabled();
   }
 
   public isSignedIn(): boolean {
@@ -68,6 +90,7 @@ class SuitDuelGoogleDriveSync {
   private saveToken(token: string, expiresInSeconds = 3500): void {
     this.accessToken = token;
     this.expiresAt = Date.now() + expiresInSeconds * 1000;
+    saveAutoSyncEnabled(true);
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         window.localStorage.setItem(TOKEN_KEY, token);
@@ -110,7 +133,7 @@ class SuitDuelGoogleDriveSync {
     });
   }
 
-  public async signInWithGoogleDrive(): Promise<{ success: boolean; error?: string }> {
+  public async signInWithGoogleDrive(silentOnly = false): Promise<{ success: boolean; error?: string }> {
     if (this.isElectron()) {
       return { success: false, error: 'Google OAuth is blocked inside Electron. Use Export / Import JSON on desktop.' };
     }
@@ -122,10 +145,17 @@ class SuitDuelGoogleDriveSync {
           await SocialLogin.initialize({ google: { webClientId: DEFAULT_WEB_CLIENT_ID } });
           this.initialized = true;
         }
+        const timeoutMs = silentOnly ? 8_000 : 25_000;
         const res = await Promise.race([
-          SocialLogin.login({ provider: 'google', options: { scopes: [DRIVE_SCOPE] } }),
+          SocialLogin.login({
+            provider: 'google',
+            options: {
+              scopes: [DRIVE_SCOPE],
+              ...(silentOnly ? { filterByAuthorizedAccounts: true } : {}),
+            } as { scopes: string[] },
+          }),
           new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Google sign-in timed out after 25s. Please try again.')), 25_000)
+            setTimeout(() => reject(new Error('Google sign-in timed out. Please try again.')), timeoutMs),
           ),
         ]);
         const token = (res?.result as { accessToken?: { token?: string } })?.accessToken?.token;
@@ -140,36 +170,45 @@ class SuitDuelGoogleDriveSync {
     try {
       await this.loadGsiScript();
       return await new Promise((resolve) => {
-        const oauth2 = (window as {
-          google?: {
-            accounts?: {
-              oauth2?: {
-                initTokenClient: (cfg: {
-                  client_id: string;
-                  scope: string;
-                  callback: (r: { access_token?: string; error?: string; error_description?: string }) => void;
-                }) => { requestAccessToken: (o?: { prompt?: string }) => void };
+        const oauth2 = (
+          window as {
+            google?: {
+              accounts?: {
+                oauth2?: {
+                  initTokenClient: (cfg: {
+                    client_id: string;
+                    scope: string;
+                    callback: (r: { access_token?: string; error?: string; error_description?: string }) => void;
+                  }) => { requestAccessToken: (o?: { prompt?: string }) => void };
+                };
               };
             };
-          };
-        }).google?.accounts?.oauth2;
+          }
+        ).google?.accounts?.oauth2;
         if (!oauth2) {
           resolve({ success: false, error: 'Google Identity Services unavailable.' });
           return;
         }
+        const timer = silentOnly
+          ? setTimeout(() => resolve({ success: false, error: 'Silent Google Drive refresh timed out.' }), 6_000)
+          : null;
         const client = oauth2.initTokenClient({
           client_id: DEFAULT_WEB_CLIENT_ID,
           scope: DRIVE_SCOPE,
           callback: (resp) => {
+            if (timer) clearTimeout(timer);
             if (resp.access_token) {
               this.saveToken(resp.access_token, 3500);
               resolve({ success: true });
             } else {
-              resolve({ success: false, error: resp.error_description || resp.error || 'Google Drive sign-in cancelled' });
+              resolve({
+                success: false,
+                error: resp.error_description || resp.error || 'Google Drive sign-in cancelled',
+              });
             }
           },
         });
-        client.requestAccessToken({ prompt: 'consent' });
+        client.requestAccessToken({ prompt: silentOnly ? '' : 'consent' });
       });
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : 'Google Drive sign-in failed' };
@@ -178,6 +217,7 @@ class SuitDuelGoogleDriveSync {
 
   public async signOut(): Promise<void> {
     this.clearToken();
+    saveAutoSyncEnabled(false);
     if (this.isNativeCapacitor()) {
       try {
         const { SocialLogin } = await import('@capgo/capacitor-social-login');
@@ -200,7 +240,7 @@ class SuitDuelGoogleDriveSync {
     }
     if (resp.status === 401 && allowRetry) {
       this.clearToken();
-      const reauth = await this.signInWithGoogleDrive();
+      const reauth = await this.signInWithGoogleDrive(true);
       if (reauth.success && this.accessToken) {
         return this.fetchWithAuth(url, init, false);
       }
@@ -211,7 +251,7 @@ class SuitDuelGoogleDriveSync {
   private async findSaveFile(): Promise<{ id: string } | null> {
     const q = encodeURIComponent(`name='${SAVE_FILE_NAME}' and trashed=false`);
     const resp = await this.fetchWithAuth(
-      `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)&pageSize=1`
+      `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id)&pageSize=1`,
     );
     if (!resp.ok) throw new Error(`Drive lookup failed (${resp.status})`);
     const data = (await resp.json()) as { files?: Array<{ id?: string }> };
@@ -219,13 +259,19 @@ class SuitDuelGoogleDriveSync {
     return id ? { id } : null;
   }
 
-  private async downloadSaveFile(fileId: string): Promise<CareerStats> {
+  private async downloadSaveFile(fileId: string): Promise<CloudBackupPayload> {
     const resp = await this.fetchWithAuth(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
     );
     if (!resp.ok) throw new Error(`Drive download failed (${resp.status})`);
-    const parsed = JSON.parse(await resp.text()) as { stats?: Partial<CareerStats> } & Partial<CareerStats>;
-    return normalizeStats(parsed.stats ?? parsed);
+    const parsed = JSON.parse(await resp.text()) as {
+      stats?: Partial<CareerStats>;
+      config?: Partial<GameConfig>;
+    } & Partial<CareerStats>;
+    return {
+      stats: normalizeStats(parsed.stats ?? parsed),
+      config: parsed.config ? normalizeConfig(parsed.config) : undefined,
+    };
   }
 
   private async uploadSaveFile(jsonStr: string, existingFileId?: string): Promise<string> {
@@ -250,111 +296,153 @@ class SuitDuelGoogleDriveSync {
     return res.id || existingFileId || '';
   }
 
-  private statsMatch(a: CareerStats, b: CareerStats): boolean {
-    return (
-      a.duelsPlayed === b.duelsPlayed &&
-      a.wins === b.wins &&
-      a.losses === b.losses &&
-      a.bestStreak === b.bestStreak
-    );
+  public async sync(options: { silentRefresh?: boolean } = {}): Promise<SuitDuelDriveSyncResult> {
+    if (this.inFlightSync) return this.inFlightSync;
+
+    const run = async (): Promise<SuitDuelDriveSyncResult> => {
+      if (!this.isSignedIn()) {
+        if (options.silentRefresh && this.isAutoSyncEnabled()) {
+          const refreshed = await this.signInWithGoogleDrive(true);
+          if (!refreshed.success) {
+            return {
+              success: false,
+              status: 'needs-reauth',
+              message: 'Google Drive session expired. Tap Sync with Google Drive to reconnect.',
+            };
+          }
+        } else {
+          return { success: false, status: 'error', message: 'Sign in with Google Drive first.' };
+        }
+      }
+
+      try {
+        const localStats = loadStats();
+        const localConfig = loadConfig();
+        const existing = await this.findSaveFile();
+        if (!existing) {
+          await this.uploadSaveFile(exportBackupJson());
+          return {
+            success: true,
+            status: 'uploaded',
+            stats: localStats,
+            config: localConfig,
+            message: 'Uploaded your Suit Duel save to Google Drive AppData.',
+          };
+        }
+
+        const cloud = await this.downloadSaveFile(existing.id);
+        const sameStats = statsMatch(localStats, cloud.stats);
+        const sameConfig = !cloud.config || configsMatch(localConfig, cloud.config);
+
+        if (sameStats && sameConfig) {
+          return {
+            success: true,
+            status: 'synced',
+            stats: localStats,
+            config: localConfig,
+            fileId: existing.id,
+            message: 'Device and Google Drive saves are in sync.',
+          };
+        }
+
+        // If only config differs (stats are identical), keep the latest local/cloud config in sync without conflict prompt.
+        if (sameStats && cloud.config && !sameConfig) {
+          await this.uploadSaveFile(exportBackupJson(), existing.id);
+          return {
+            success: true,
+            status: 'uploaded',
+            stats: localStats,
+            config: localConfig,
+            fileId: existing.id,
+            message: 'Synced updated settings to Google Drive.',
+          };
+        }
+
+        const localHas = hasMeaningfulStats(localStats);
+        const cloudHas = hasMeaningfulStats(cloud.stats);
+        if (!localHas && cloudHas) {
+          saveConflictBackup(localStats);
+          const imported = importBackupJson(
+            JSON.stringify({ stats: cloud.stats, config: cloud.config }),
+          );
+          return {
+            success: true,
+            status: 'downloaded',
+            stats: imported.stats ?? cloud.stats,
+            config: imported.config ?? cloud.config ?? localConfig,
+            fileId: existing.id,
+            message: `Restored ${cloud.stats.wins} wins from Google Drive!`,
+          };
+        }
+        if (localHas && !cloudHas) {
+          saveConflictBackup(cloud.stats);
+          await this.uploadSaveFile(exportBackupJson(), existing.id);
+          return {
+            success: true,
+            status: 'uploaded',
+            stats: localStats,
+            config: localConfig,
+            fileId: existing.id,
+            message: 'Updated Google Drive with your device career stats.',
+          };
+        }
+
+        return {
+          success: false,
+          status: 'conflict',
+          localStats,
+          cloudStats: cloud.stats,
+          cloudConfig: cloud.config,
+          fileId: existing.id,
+          message: 'Device and Google Drive have different stats. Choose which save to keep.',
+        };
+      } catch (err) {
+        return {
+          success: false,
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Google Drive sync failed.',
+        };
+      }
+    };
+
+    this.inFlightSync = run().finally(() => {
+      this.inFlightSync = null;
+    });
+    return this.inFlightSync;
   }
 
-  public async sync(): Promise<SuitDuelDriveSyncResult> {
-    if (!this.isSignedIn()) {
-      return { success: false, status: 'error', message: 'Sign in with Google Drive first.' };
-    }
-    try {
-      const localStats = loadStats();
-      const existing = await this.findSaveFile();
-      if (!existing) {
-        await this.uploadSaveFile(exportBackupJson());
-        return {
-          success: true,
-          status: 'uploaded',
-          stats: localStats,
-          message: 'Uploaded your Suit Duel save to Google Drive AppData.',
-        };
-      }
-
-      const cloudStats = await this.downloadSaveFile(existing.id);
-      if (this.statsMatch(localStats, cloudStats)) {
-        return {
-          success: true,
-          status: 'synced',
-          stats: localStats,
-          fileId: existing.id,
-          message: 'Device and Google Drive saves are in sync.',
-        };
-      }
-
-      const localHas = hasMeaningfulStats(localStats);
-      const cloudHas = hasMeaningfulStats(cloudStats);
-      if (!localHas && cloudHas) {
-        saveConflictBackup(localStats);
-        const imported = importBackupJson(JSON.stringify(cloudStats));
-        return {
-          success: true,
-          status: 'downloaded',
-          stats: imported.stats ?? cloudStats,
-          fileId: existing.id,
-          message: `Restored ${cloudStats.wins} wins from Google Drive!`,
-        };
-      }
-      if (localHas && !cloudHas) {
-        saveConflictBackup(cloudStats);
-        await this.uploadSaveFile(exportBackupJson(), existing.id);
-        return {
-          success: true,
-          status: 'uploaded',
-          stats: localStats,
-          fileId: existing.id,
-          message: 'Updated Google Drive with your device career stats.',
-        };
-      }
-
-      return {
-        success: false,
-        status: 'conflict',
-        localStats,
-        cloudStats,
-        fileId: existing.id,
-        message: 'Device and Google Drive have different stats. Choose which save to keep.',
-      };
-    } catch (err) {
-      return {
-        success: false,
-        status: 'error',
-        message: err instanceof Error ? err.message : 'Google Drive sync failed.',
-      };
-    }
+  public async syncInBackground(): Promise<SuitDuelDriveSyncResult | null> {
+    if (!this.isAutoSyncEnabled() || this.isElectron()) return null;
+    return this.sync({ silentRefresh: true });
   }
 
   public async resolveConflictChoice(
     choice: 'local' | 'cloud',
     localStats: CareerStats,
     cloudStats: CareerStats,
-    fileId?: string
+    fileId?: string,
+    cloudConfig?: GameConfig,
   ): Promise<SuitDuelDriveSyncResult> {
     try {
       if (choice === 'cloud') {
         saveConflictBackup(localStats);
         saveStats(cloudStats);
+        if (cloudConfig) saveConfig(cloudConfig);
         return {
           success: true,
           status: 'downloaded',
           stats: cloudStats,
+          config: cloudConfig ?? loadConfig(),
           message: 'Restored Google Drive save (previous device save backed up locally).',
         };
       } else {
         saveConflictBackup(cloudStats);
-        await this.uploadSaveFile(
-          JSON.stringify({ schema: 'suitduel_backup_v1', exportedAt: new Date().toISOString(), stats: localStats }, null, 2),
-          fileId
-        );
+        await this.uploadSaveFile(exportBackupJson(), fileId);
         return {
           success: true,
           status: 'uploaded',
           stats: localStats,
+          config: loadConfig(),
           message: 'Kept device save & updated Google Drive (overwritten Drive save backed up locally).',
         };
       }
